@@ -62,15 +62,21 @@ def train_incremental_by_year(
     base_params: dict,
     prepare: Callable,
     build_rank_dataset: Callable,
+    encoders: dict | None = None,
 ) -> tuple[lgb.Booster, dict, pd.DataFrame, dict]:
-    """カレンダー年ごとに累積データで增量学習（init_model で継続）"""
+    """カレンダー年ごとに累積データで增量学習（init_model で継続）
+
+    encoders を渡すと、そのエンコーダを使う（全期間で事前構築した辞書を渡せば、
+    後年に初出するカテゴリが未知値 = 負値に化けるのを防げる）。
+    None の場合は最初の年のデータからエンコーダを構築する（従来動作）。
+    """
     years = get_calendar_years(df)
     if not years:
         raise ValueError("学習データに有効な年がありません")
 
     params = build_lgbm_params(best_params, base_params)
     rounds_per_year = max(30, best_params["num_boost_round"] // len(years))
-    encoders: dict = {}
+    encoders = dict(encoders) if encoders else {}
     model: lgb.Booster | None = None
     x_train = None
     dates = pd.to_datetime(df["開催日"])
