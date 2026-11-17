@@ -1,14 +1,11 @@
 """
-元データからの抽出を行う。
+元データフォルダ内の txt からレース・選手データを抽出する。
 
-- グレード: 丸亀グレード別レース2014_2025.csv
-- レース: 競走成績TXT（着・展示・気象・3連単オッズ）
-- 選手: fan*.txt（登番・級・全国勝率など）
-
-計算は CalcRD.py、統合出力は ComRD.py。
+- 計算処理は行わない（CalcRD.py へ委譲）
+- 統合出力は行わない（ComRD.py へ委譲）
 
 使い方:
-    python レースデータ抽出コード/ExtRD.py   # グレードCSV生成
+    python レースデータ抽出コード/ExtRD.py   # グレードCSV生成（初回・更新時）
 """
 from __future__ import annotations
 
@@ -21,14 +18,39 @@ import pandas as pd
 BASE_DIR = Path(__file__).resolve().parent.parent
 GRADE_SOURCE_DIR = BASE_DIR / "元データ" / "丸亀グレード別レース名2014_2025"
 RACE_INPUT_DIR = BASE_DIR / "元データ" / "競走成績"
-OUTPUT_PATH = BASE_DIR / "元データ" / "丸亀グレード別レース2014_2025.csv"
+PLAYER_INPUT_DIR = BASE_DIR / "元データ" / "選手データ"
+GRADE_OUTPUT_PATH = BASE_DIR / "元データ" / "丸亀グレード別レース2014_2025.csv"
 MARUGAME_CODE = "15"
 
-OUTPUT_COLUMNS = ["開催日", "日目", "レース", "グレード", "レース名", "優勝戦"]
 RACE_KEY = ["開催日", "日目", "レース"]
+RACE_ROW_KEY = ["開催日", "日目", "レース", "艇"]
+
+GRADE_COLUMNS = ["開催日", "日目", "レース", "グレード", "レース名", "優勝戦"]
+
+PLAYER_EXTRACT_COLS = [
+    "級", "身長", "体重", "今期能力指数",
+    "平均スタートタイミング",
+]
+for _course in range(1, 7):
+    PLAYER_EXTRACT_COLS += [
+        f"{_course}コース進入回数",
+        f"{_course}コース複勝率",
+        f"{_course}コース平均スタートタイミング",
+        f"{_course}コース平均スタート順位",
+    ]
+EXTRACT_COLUMNS = [
+    "開催日", "日目", "レース",
+    "着", "艇",
+    "登番", "選手名", "モーター", "ボート", "展示",
+    "天気", "風向", "風速", "波高",
+    "3連単オッズ",
+] + PLAYER_EXTRACT_COLS
 
 RACE_HEADER = re.compile(r"^(\d+)R\s+.+H\d+m")
 BLOCK_DATE = re.compile(r"第\s*(\d+)日\s+(\d{4})/\s*(\d+)/\s*(\d+)")
+
+
+# --- グレードCSV（当地勝率計算用メタデータ） ---
 
 
 def normalize_race_name(name: str) -> str:
@@ -37,7 +59,6 @@ def normalize_race_name(name: str) -> str:
 
 
 def load_meeting_grade_lookup() -> dict[str, str]:
-    """丸亀グレード別レース名 CSV からレース名→グレードの辞書を構築"""
     lookup: dict[str, str] = {}
     for csv_path in sorted(GRADE_SOURCE_DIR.glob("*/*_ALL.csv")):
         df = pd.read_csv(csv_path)
@@ -145,7 +166,6 @@ def extract_grade_rows_from_block(
 
 
 def build_grade_race_table(years: range | None = None) -> pd.DataFrame:
-    """競走成績からグレード・優勝戦付きレース表を構築"""
     if years is None:
         years = range(14, 26)
 
@@ -185,16 +205,16 @@ def build_grade_race_table(years: range | None = None) -> pd.DataFrame:
                     block_lines.append(s)
 
     if not records:
-        return pd.DataFrame(columns=OUTPUT_COLUMNS)
+        return pd.DataFrame(columns=GRADE_COLUMNS)
 
     df = pd.DataFrame(records)
     df = df.drop_duplicates(subset=RACE_KEY, keep="last")
     df = df.sort_values(RACE_KEY).reset_index(drop=True)
-    return df[OUTPUT_COLUMNS]
+    return df[GRADE_COLUMNS]
 
 
 def load_grade_race_table(path: Path | None = None) -> pd.DataFrame:
-    csv_path = path or OUTPUT_PATH
+    csv_path = path or GRADE_OUTPUT_PATH
     if not csv_path.exists():
         raise FileNotFoundError(
             f"グレードCSVが見つかりません: {csv_path}\n"
@@ -215,39 +235,19 @@ def _to_bool(value) -> bool:
 
 
 def save_grade_csv(df: pd.DataFrame, path: Path | None = None) -> Path:
-    output_path = path or OUTPUT_PATH
+    output_path = path or GRADE_OUTPUT_PATH
     output_path.parent.mkdir(parents=True, exist_ok=True)
     df.to_csv(output_path, index=False, encoding="UTF-8-sig")
     return output_path
 
 
-def attach_grade_info(
-    race_df: pd.DataFrame,
-    grade_df: pd.DataFrame,
-) -> pd.DataFrame:
-    """丸亀グレード別レースCSVからグレード・優勝戦をレース行へ付与"""
-    grade_cols = grade_df.rename(
-        columns={"グレード": "grade", "優勝戦": "is_championship"}
-    )
-    merged = race_df.merge(
-        grade_cols[["開催日", "日目", "レース", "grade", "is_championship"]],
-        on=["開催日", "日目", "レース"],
-        how="left",
-    )
-    merged["grade"] = merged["grade"].fillna("一般")
-    merged["is_championship"] = merged["is_championship"].fillna(False).astype(bool)
-    return merged
-
-
 # --- 選手データ抽出 (fan*.txt) ---
-
-PLAYER_INPUT_DIR = BASE_DIR / "元データ" / "選手データ"
 
 EXCLUDED_RESULT_CODES = ("F", "L0", "L1", "K0", "K1", "S0", "S1", "S2")
 SKIP_FIELDS = {
     "名前カナ", "支部", "年号", "生年月日", "性別", "年齢", "血液型",
     "コースなしL0回数", "コースなしL1回数", "コースなしK0回数", "コースなしK1回数",
-    "前期級", "前々期級", "前々々期級", "前期能力指数", "今期能力指数", "養成期", "出身地",
+    "前期級", "前々期級", "前々々期級", "前期能力指数", "養成期", "出身地",
 }
 for _course in range(1, 7):
     for _code in EXCLUDED_RESULT_CODES:
@@ -310,7 +310,10 @@ FIELD_SPEC += [
 RECORD_SIZE = sum(size for _, size in FIELD_SPEC)
 assert RECORD_SIZE == 416
 
-RATE_2DEC = {"勝率", "平均スタートタイミング"}
+# 旧形式（fan1310以前）は末尾の「出身地」(6バイト)が無い410バイトレコード
+OLD_RECORD_SIZE = RECORD_SIZE - 6
+
+RATE_2DEC = {"勝率", "平均スタートタイミング", "今期能力指数", "前期能力指数"}
 RATE_2DEC |= {f"{c}コース平均スタートタイミング" for c in range(1, 7)}
 RATE_2DEC |= {f"{c}コース平均スタート順位" for c in range(1, 7)}
 
@@ -373,12 +376,14 @@ def convert_field(name: str, raw: str) -> str | int | float | None:
 
 def parse_player_record(line: str) -> dict | None:
     raw = line.encode("cp932")
-    if len(raw) < RECORD_SIZE:
+    if len(raw) < OLD_RECORD_SIZE:
         return None
 
     row: dict = {}
     pos = 0
     for name, size in FIELD_SPEC:
+        if pos + size > len(raw):
+            break  # 旧形式(410バイト): 末尾の出身地なし
         chunk = raw[pos : pos + size].decode("cp932", errors="replace")
         if name not in SKIP_FIELDS:
             row[name] = convert_field(name, chunk)
@@ -436,19 +441,82 @@ def extract_player_records(years: range) -> list[dict]:
     return dedupe_player_records(records)
 
 
-def extract_player_dataframe(years: range) -> pd.DataFrame:
-    return pd.DataFrame(extract_player_records(years))
+def applied_review_period(race_date) -> tuple[pd.Timestamp, pd.Timestamp]:
+    """開催日に適用される級別審査の対象期間（集計期間）を返す。
+
+    公式サイクル:
+      前期審査 5/1〜10/31 → 翌年 1/1〜6/30 に適用
+      後期審査 11/1〜翌4/30 → 同年 7/1〜12/31 に適用
+    """
+    y = race_date.year
+    if race_date.month <= 6:  # 前期適用 → 前年10月版 (前年5/1〜10/31集計)
+        return pd.Timestamp(y - 1, 5, 1), pd.Timestamp(y - 1, 10, 31)
+    # 後期適用 → 当年4月版 (前年11/1〜当年4/30集計)
+    return pd.Timestamp(y - 1, 11, 1), pd.Timestamp(y, 4, 30)
+
+
+def pick_player_period_row(group: pd.DataFrame, race_date) -> pd.Series | None:
+    """開催日に対応する選手統計行を返す（適用期間ルール、未収録はNone）"""
+    start, end = applied_review_period(race_date)
+    m = group[(group["算出期間自"] == start) & (group["算出期間至"] == end)]
+    if len(m) == 0:
+        return None
+    return m.iloc[-1]
+
+
+def attach_player_fields(race_df: pd.DataFrame, player_df: pd.DataFrame) -> pd.DataFrame:
+    """抽出済み選手統計をレース行へ付与（期間一致）"""
+    player_cols = [c for c in PLAYER_EXTRACT_COLS if c in player_df.columns]
+    player_groups = {
+        int(toban): group.sort_values("算出期間自").reset_index(drop=True)
+        for toban, group in player_df.groupby("登番")
+    }
+
+    matched_cols = {col: [] for col in player_cols}
+    race = race_df.copy()
+    race["開催日"] = pd.to_datetime(race["開催日"])
+
+    for row in race.itertuples(index=False):
+        toban = int(row.登番)
+        group = player_groups.get(toban)
+        if group is None or len(group) == 0:
+            for col in player_cols:
+                matched_cols[col].append(pd.NA)
+            continue
+
+        pick = pick_player_period_row(group, row.開催日)
+        if pick is None:
+            for col in player_cols:
+                matched_cols[col].append(pd.NA)
+            continue
+
+        for col in player_cols:
+            matched_cols[col].append(pick[col])
+
+    out = race_df.copy()
+    for col in player_cols:
+        out[col] = matched_cols[col]
+    return out
 
 
 # --- レース結果抽出 (競走成績TXT) ---
 
-INVALID_RESULT = re.compile(r"^(F|L|K\d*|S[012]|\.)$")
+# 着順欄: 01-06(完走) / F(フライング) / L0・L1(出遅れ) / S0-S2(失格) / K0・K1(欠場)
+# 丸亀データはこれらを含む全レース・全艇を保存する。
+RESULT_MARK = re.compile(r"^(0[1-6]|F\d*|L\d*|S\d*|K\d*)$")
 WEATHER_PATTERN = re.compile(
     r"(晴|曇り|雨|小雨|霧雨|雪|くもり|曇)\s+風\s+(\S+)\s+(\d+)m\s+波\s+(\d+)cm"
 )
 PAYOUT_HEADER = "[払戻金]"
 PAYOUT_RACE = re.compile(r"^(\d+)R\s+(\S+)\s+(\S+)")
 RACE_DETAIL = re.compile(r"^\d+R\s+")
+
+
+def normalize_result_mark(mark: str) -> int | str:
+    """完走は int(1-6)、それ以外(F/L/S/K)は文字列のまま返す"""
+    if mark.isdigit():
+        return int(mark)
+    return mark
 
 
 def parse_payout_line(line: str) -> tuple[int, str, float] | None:
@@ -507,11 +575,12 @@ def safe_float(value: str) -> float | None:
 
 
 def parse_racer_row(parts, current_date, day_number, current_race, current_weather):
-    chaku_raw = parts[0]
-    if not chaku_raw.isdigit():
+    """成績1行を解析。完走(01-06)・F/L/S/K のいずれも対象。"""
+    if not RESULT_MARK.fullmatch(parts[0]):
+        return None
+    if len(parts) < 5 or not parts[1].isdigit() or not parts[2].isdigit():
         return None
 
-    chaku = int(chaku_raw)
     tei = int(parts[1])
     toban = int(parts[2])
 
@@ -527,37 +596,42 @@ def parse_racer_row(parts, current_date, day_number, current_race, current_weath
     name = "".join(parts[3:name_end])
     remain = parts[name_end:]
 
-    if len(remain) < 3:
+    if len(remain) < 2 or not remain[0].isdigit() or not remain[1].isdigit():
         return None
+
+    tenji = safe_float(remain[2]) if len(remain) >= 3 else None
+    weather = current_weather or {
+        "天気": None,
+        "風向": None,
+        "風速": None,
+        "波高": None,
+    }
 
     return {
         "開催日": current_date,
         "日目": day_number,
         "レース": current_race,
-        "着": chaku,
+        "着": normalize_result_mark(parts[0]),
         "艇": tei,
         "登番": toban,
         "選手名": name,
         "モーター": int(remain[0]),
         "ボート": int(remain[1]),
-        "展示": safe_float(remain[2]),
-        **current_weather,
+        "展示": tenji,
+        **weather,
     }
 
 
 def finalize_race(
     race_rows: list[dict],
-    current_weather,
-    race_invalid: bool,
     current_date,
     day_number,
     current_race: int | None,
     payouts: dict[int, tuple[str, float]],
 ) -> list[dict]:
+    """1レース分を確定。F/L/S/K を含む全艇を保存する。"""
     if (
-        race_invalid
-        or current_weather is None
-        or len(race_rows) != 6
+        not race_rows
         or day_number is None
         or current_date is None
         or current_race is None
@@ -587,7 +661,6 @@ def process_marugame_block(
     current_race = None
     current_weather = None
     race_rows: list[dict] = []
-    race_invalid = False
 
     for line in block_lines:
         if not line:
@@ -597,14 +670,12 @@ def process_marugame_block(
         if race_match:
             block_records.extend(
                 finalize_race(
-                    race_rows, current_weather, race_invalid,
-                    meeting_date, day_number, current_race, payouts,
+                    race_rows, meeting_date, day_number, current_race, payouts,
                 )
             )
 
             current_race = int(race_match.group(1))
             race_rows = []
-            race_invalid = False
 
             weather_match = WEATHER_PATTERN.search(line)
             if weather_match:
@@ -619,15 +690,7 @@ def process_marugame_block(
             continue
 
         parts = line.split()
-        if len(parts) < 8:
-            continue
-
-        if parts[0] not in {"01", "02", "03", "04", "05", "06"}:
-            if INVALID_RESULT.fullmatch(parts[0]):
-                race_invalid = True
-            continue
-
-        if current_race is None or current_weather is None:
+        if len(parts) < 5 or current_race is None:
             continue
 
         try:
@@ -641,8 +704,7 @@ def process_marugame_block(
 
     block_records.extend(
         finalize_race(
-            race_rows, current_weather, race_invalid,
-            meeting_date, day_number, current_race, payouts,
+            race_rows, meeting_date, day_number, current_race, payouts,
         )
     )
     return block_records
@@ -686,6 +748,185 @@ def extract_race_records(years: range) -> list[dict]:
 
 def extract_race_dataframe(years: range) -> pd.DataFrame:
     return pd.DataFrame(extract_race_records(years))
+
+
+HISTORY_COLUMNS = ["開催日", "日目", "レース", "登番", "着", "モーター", "ボート", "場"]
+KBGN_RE = re.compile(r"^(\d+)KBGN$")
+KEND_RE = re.compile(r"^(\d+)KEND$")
+
+
+def process_history_block(
+    block_lines: list[str],
+    fallback_date: str | None,
+    venue_code: str,
+) -> list[dict]:
+    """全場ブロックから勝率計算用の最小レース結果を抽出する。
+
+    F/L/S/K 艇自体は着順点の対象外のため履歴に入れないが、
+    同一レースの完走艇は履歴に含める（レースごと除外しない）。
+    """
+    meeting_date, day_number = parse_block_date(block_lines, fallback_date)
+    if meeting_date is None or day_number is None:
+        return []
+
+    records: list[dict] = []
+    current_race = None
+    race_rows: list[dict] = []
+
+    def flush_race() -> None:
+        nonlocal race_rows, current_race
+        if current_race is None:
+            race_rows = []
+            return
+        for row in race_rows:
+            records.append(
+                {
+                    "開催日": meeting_date,
+                    "日目": day_number,
+                    "レース": current_race,
+                    "登番": row["登番"],
+                    "着": row["着"],
+                    "モーター": row["モーター"],
+                    "ボート": row["ボート"],
+                    "場": venue_code,
+                }
+            )
+        race_rows = []
+
+    for line in block_lines:
+        if not line:
+            continue
+
+        race_match = RACE_HEADER.match(line)
+        if race_match:
+            flush_race()
+            current_race = int(race_match.group(1))
+            continue
+
+        parts = line.split()
+        if len(parts) < 5 or current_race is None:
+            continue
+
+        # 勝率履歴は完走艇(01-06)のみ
+        if parts[0] not in {"01", "02", "03", "04", "05", "06"}:
+            continue
+        if not parts[1].isdigit() or not parts[2].isdigit():
+            continue
+
+        try:
+            chaku = int(parts[0])
+            toban = int(parts[2])
+            name_end = None
+            for i in range(3, len(parts)):
+                if parts[i].isdigit():
+                    name_end = i
+                    break
+            if name_end is None or len(parts[name_end:]) < 2:
+                continue
+            if not parts[name_end].isdigit() or not parts[name_end + 1].isdigit():
+                continue
+            race_rows.append(
+                {
+                    "着": chaku,
+                    "登番": toban,
+                    "モーター": int(parts[name_end]),
+                    "ボート": int(parts[name_end + 1]),
+                }
+            )
+        except (ValueError, IndexError):
+            continue
+
+    flush_race()
+    return records
+
+
+def extract_history_records(years: range) -> list[dict]:
+    """全競艇場の成績履歴（勝率・連対率計算用）"""
+    records: list[dict] = []
+
+    for year in years:
+        year_dir = RACE_INPUT_DIR / f"{year}年"
+        if not year_dir.exists():
+            continue
+
+        for txt_file in sorted(year_dir.rglob("*.TXT"), key=file_sort_key):
+            fallback_date = extract_date_from_filename(txt_file.name)
+            with open(txt_file, encoding="UTF-8") as f:
+                lines = f.readlines()
+
+            in_block = False
+            venue_code: str | None = None
+            block_lines: list[str] = []
+
+            for raw in lines:
+                s = raw.strip()
+                m_bgn = KBGN_RE.match(s)
+                if m_bgn:
+                    if in_block and block_lines and venue_code is not None:
+                        records.extend(
+                            process_history_block(block_lines, fallback_date, venue_code)
+                        )
+                    venue_code = m_bgn.group(1)
+                    in_block = True
+                    block_lines = []
+                    continue
+
+                if KEND_RE.match(s):
+                    if in_block and block_lines and venue_code is not None:
+                        records.extend(
+                            process_history_block(block_lines, fallback_date, venue_code)
+                        )
+                    in_block = False
+                    venue_code = None
+                    block_lines = []
+                    continue
+
+                if in_block:
+                    block_lines.append(s)
+
+    return records
+
+
+def extract_history_dataframe(years: range) -> pd.DataFrame:
+    records = extract_history_records(years)
+    if not records:
+        return pd.DataFrame(columns=HISTORY_COLUMNS)
+    return pd.DataFrame(records)
+
+
+def extract(
+    years: range,
+    player_years: range | None = None,
+) -> tuple[pd.DataFrame, list[dict]]:
+    """
+    txt から抽出可能な項目のみを DataFrame 化する。
+
+    Returns:
+        (抽出DataFrame, 選手生データ) — 生データは CalcRD への計算入力用
+    """
+    if player_years is None:
+        player_years = range(years.start, years.stop + 1)
+
+    race_df = extract_race_dataframe(years)
+    player_records = extract_player_records(player_years)
+
+    if len(race_df) == 0:
+        return pd.DataFrame(columns=EXTRACT_COLUMNS), player_records
+
+    player_df = pd.DataFrame(player_records)
+    if len(player_df) > 0:
+        player_df["算出期間自"] = pd.to_datetime(player_df["算出期間自"])
+        player_df["算出期間至"] = pd.to_datetime(player_df["算出期間至"])
+        merged = attach_player_fields(race_df, player_df)
+    else:
+        merged = race_df.copy()
+
+    for col in EXTRACT_COLUMNS:
+        if col not in merged.columns:
+            merged[col] = pd.NA
+
+    merged = merged[EXTRACT_COLUMNS]
+    return merged, player_records
 
 
 def main():
