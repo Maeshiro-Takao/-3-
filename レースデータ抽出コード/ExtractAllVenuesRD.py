@@ -1,14 +1,14 @@
-"""全24場の一般戦レース・気象データを場別・前期後期で保存する。
+"""全24場のレース・気象データを場別・前期後期で保存する。
 
-レースデータの列は丸亀既存形式:
-  開催日,日目,レース,艇,着,登番,モーター,ボート,展示,3連単オッズ
+レースデータの列:
+  開催日,日目,レース,艇,着,登番,モーター,ボート,展示,3連単オッズ,グレード
 気象データ:
   開催日,日目,レース,天気,風向,風速,波高
 
-一般戦の判定:
-  丸亀 … 元データ/丸亀グレード別レース2014_2025.csv
-  徳山 … 元データ/徳山グレード別レース2014_2025
-  他場 … 開催名からの推定（SG/G1/G2/G3キーワード。取りこぼしはG3の一部のみ）
+グレード（一般 / G3 / G2 / G1 / SG）:
+  丸亀 2014年以降 … 元データ/丸亀グレード別レース2014_2025.csv
+  徳山 2014年以降 … 元データ/徳山グレード別レース2014_2025 の節開始日
+  その他・公式未収録 … 開催名からの推定（SG/G1/G2/G3キーワード）
 
 使い方:
     python レースデータ抽出コード/ExtractAllVenuesRD.py
@@ -39,9 +39,11 @@ BASE = Path(__file__).resolve().parent.parent
 RACE_DIR = BASE / "レースデータ"
 WEATHER_DIR = BASE / "気象データ"
 MARUGAME_GRADE = BASE / "元データ" / "丸亀グレード別レース2014_2025.csv"
+TOKUYAMA_GRADE_DIR = BASE / "元データ" / "徳山グレード別レース2014_2025"
 YEARS = range(12, 26)  # 2012-2025
 KEY = ["開催日", "日目", "レース"]
-RACE_COLS = KEY + ["艇", "着", "登番", "モーター", "ボート", "展示", "3連単オッズ"]
+GRADE_VALUES = ("一般", "G3", "G2", "G1", "SG")
+RACE_COLS = KEY + ["艇", "着", "登番", "モーター", "ボート", "展示", "3連単オッズ", "グレード"]
 WEATHER_COLS = KEY + ["天気", "風向", "風速", "波高"]
 
 VENUE_NAMES = {
@@ -100,10 +102,52 @@ def infer_grade(title: str | None) -> str:
     return "一般"
 
 
-def load_marugame_general_keys() -> pd.DataFrame:
-    g = pd.read_csv(MARUGAME_GRADE)
+def normalize_grade(value) -> str:
+    if value is None or (isinstance(value, float) and pd.isna(value)):
+        return "一般"
+    text = unicodedata.normalize("NFKC", str(value).strip())
+    text = text.replace("Ｇ", "G").replace(" ", "")
+    key = text.upper()
+    if key in {"SG"}:
+        return "SG"
+    if key in {"G1", "GI", "GⅠ"}:
+        return "G1"
+    if key in {"G2", "GII", "GⅡ"}:
+        return "G2"
+    if key in {"G3", "GIII", "GⅢ"}:
+        return "G3"
+    if text in {"一般", "一般戦"}:
+        return "一般"
+    return text if text in GRADE_VALUES else "一般"
+
+
+def load_marugame_grades() -> pd.DataFrame:
+    g = pd.read_csv(MARUGAME_GRADE, usecols=KEY + ["グレード"])
     g["開催日"] = g["開催日"].astype(str)
-    return g.loc[g["グレード"] == "一般", KEY]
+    g["グレード"] = g["グレード"].map(normalize_grade)
+    return g.drop_duplicates(KEY, keep="last")
+
+
+def load_tokuyama_meet_grades() -> pd.DataFrame:
+    parts: list[pd.DataFrame] = []
+    for path in sorted(TOKUYAMA_GRADE_DIR.glob("*/*_ALL.csv")):
+        d = pd.read_csv(path)
+        need = {"year", "month", "start_day", "grade"}
+        if not need.issubset(d.columns):
+            continue
+        d["開催初日"] = pd.to_datetime(
+            {
+                "year": pd.to_numeric(d["year"], errors="coerce"),
+                "month": pd.to_numeric(d["month"], errors="coerce"),
+                "day": pd.to_numeric(d["start_day"], errors="coerce"),
+            },
+            errors="coerce",
+        ).dt.strftime("%Y-%m-%d")
+        d["グレード"] = d["grade"].map(normalize_grade)
+        parts.append(d[["開催初日", "グレード"]].dropna(subset=["開催初日"]))
+    if not parts:
+        return pd.DataFrame(columns=["開催初日", "グレード"])
+    return pd.concat(parts, ignore_index=True).drop_duplicates("開催初日", keep="last")
 
 
 def extract_all() -> pd.DataFrame:
@@ -178,28 +222,30 @@ def _flush(block: list[str], fallback: str | None, venue: str) -> list[dict]:
     return out
 
 
-def keep_general(df: pd.DataFrame) -> pd.DataFrame:
-    df = df.copy()
-    df["開催日"] = df["開催日"].astype(str)
-    keep = pd.Series(False, index=df.index)
+def assign_grade(df: pd.DataFrame) -> pd.DataFrame:
+    """公式CSVがあればそれを優先し、なければ開催名推定を使う。"""
+    out = df.copy()
+    out["開催日"] = out["開催日"].astype(str)
+    out["グレード"] = out["グレード推定"].map(normalize_grade)
 
-    mg = df["場コード"] == "15"
-    if mg.any():
-        keys = load_marugame_general_keys()
-        hit = (
-            df.loc[mg, KEY]
-            .merge(keys.assign(_ok=1), on=KEY, how="left")["_ok"]
-            .notna()
-            .to_numpy()
-        )
-        pre2014 = pd.to_datetime(df.loc[mg, "開催日"]).dt.year.to_numpy() < 2014
-        inferred = df.loc[mg, "グレード推定"].eq("一般").to_numpy()
-        # 2014年以降は公式CSV、2012-2013は開催名推定
-        keep.loc[df.index[mg]] = hit | (pre2014 & inferred)
+    mg = out["場コード"] == "15"
+    if mg.any() and MARUGAME_GRADE.exists():
+        official = load_marugame_grades()
+        merged = out.loc[mg, KEY].merge(official, on=KEY, how="left")
+        has = merged["グレード"].notna().to_numpy()
+        idx = out.index[mg]
+        out.loc[idx[has], "グレード"] = merged.loc[has, "グレード"].to_numpy()
 
-    other = ~mg
-    keep.loc[other] = df.loc[other, "グレード推定"].eq("一般")
-    return df.loc[keep].copy()
+    tk = out["場コード"] == "18"
+    tok = load_tokuyama_meet_grades()
+    if tk.any() and len(tok) and "開催初日" in out.columns:
+        merged = out.loc[tk, ["開催初日"]].merge(tok, on="開催初日", how="left")
+        has = merged["グレード"].notna().to_numpy()
+        idx = out.index[tk]
+        out.loc[idx[has], "グレード"] = merged.loc[has, "グレード"].to_numpy()
+
+    out["グレード"] = out["グレード"].map(normalize_grade)
+    return out
 
 
 def save_split(df: pd.DataFrame) -> None:
@@ -226,7 +272,18 @@ def save_split(df: pd.DataFrame) -> None:
         print(f"  {venue} {year} {term}: {n_race}レース / {len(race)}行")
 
     pd.DataFrame(summary, columns=["場", "年", "期", "レース数", "行数"]).to_csv(
-        RACE_DIR / "_全場一般戦サマリ.csv", index=False, encoding="UTF-8-sig"
+        RACE_DIR / "_全場サマリ.csv", index=False, encoding="UTF-8-sig"
+    )
+    races = df.drop_duplicates(["場"] + KEY)
+    grade_summary = (
+        races.groupby(["場", "グレード"], sort=True)
+        .size()
+        .unstack(fill_value=0)
+        .reindex(columns=list(GRADE_VALUES), fill_value=0)
+        .reset_index()
+    )
+    grade_summary.to_csv(
+        RACE_DIR / "_全場グレード内訳.csv", index=False, encoding="UTF-8-sig"
     )
 
 
@@ -238,11 +295,13 @@ def main() -> None:
     print("全場の競走成績を抽出...")
     raw = extract_all()
     print(f"抽出行: {len(raw):,}")
-    print("一般戦に絞り込み...")
-    gen = keep_general(raw)
-    print(f"一般戦行: {len(gen):,} / 場数: {gen['場'].nunique()}")
+    print("グレードを付与...")
+    tagged = assign_grade(raw)
+    races = tagged.drop_duplicates(["場"] + KEY)
+    print(f"レース数: {len(races):,} / 場数: {tagged['場'].nunique()}")
+    print("グレード内訳:", races["グレード"].value_counts().to_dict())
     print("場別・前期後期で保存...")
-    save_split(gen)
+    save_split(tagged)
     print("完了")
 
 

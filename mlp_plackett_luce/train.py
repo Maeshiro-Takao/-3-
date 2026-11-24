@@ -14,11 +14,9 @@ sys.path.insert(0, str(ROOT))
 
 from config import (  # noqa: E402
     AUX_BOAT1_WEIGHT,
-    TEST_YEARS,
     TRAIN_YEARS,
     list_venues,
     venue_out_dir,
-    venue_test_dir,
     venue_train_dir,
 )
 from dataset import build_feature_store, load_years, prepare  # noqa: E402
@@ -63,9 +61,7 @@ def default_params() -> dict:
 def train_venue(venue: str, args) -> None:
     out_dir = venue_out_dir(venue)
     train_dir = venue_train_dir(venue)
-    test_dir = venue_test_dir(venue)
     train_dir.mkdir(parents=True, exist_ok=True)
-    test_dir.mkdir(parents=True, exist_ok=True)
 
     print(f"\n======== {venue} ========")
     raw = load_years(TRAIN_YEARS, venue)
@@ -134,23 +130,6 @@ def train_venue(venue: str, args) -> None:
             train_dir / "予測結果_nP3.csv",
             batch_size=int(best_params["batch_size"]),
         )
-
-    test_raw = load_years(TEST_YEARS, venue)
-    if not test_raw.empty:
-        test_df = prepare(test_raw)
-        test_metrics, test_summary = evaluate_trifecta(
-            model, test_df, enc, means, stds, int(best_params["batch_size"])
-        )
-        test_summary.to_csv(test_dir / "評価結果.csv", index=False)
-        pd.DataFrame([{"場": venue, **test_metrics}]).to_csv(
-            test_dir / "テストメトリクス.csv", index=False
-        )
-        export_all_probs(
-            model, test_df, enc, means, stds,
-            test_dir / "予測結果_nP3.csv",
-            batch_size=int(best_params["batch_size"]),
-        )
-        print("  [Test 2025]", json.dumps(to_jsonable(test_metrics), ensure_ascii=False))
     print(f"  Saved → {out_dir}")
 
 

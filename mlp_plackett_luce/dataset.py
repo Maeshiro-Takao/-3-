@@ -31,7 +31,7 @@ def is_finish(m: str) -> bool:
 
 
 def load_years(years, venue: str) -> pd.DataFrame:
-    """指定場の一般戦だけを読む。他場とは混ぜない。"""
+    """指定場のレースを読む（一般戦・重賞を含む）。他場とは混ぜない。"""
     parts = []
     for y in years:
         for term in TERMS:
@@ -55,6 +55,10 @@ def load_years(years, venue: str) -> pd.DataFrame:
 def prepare(df: pd.DataFrame) -> pd.DataFrame:
     """欠場除外。完走3艇未満のレース除外。"""
     d = df.copy()
+    if "グレード" not in d.columns:
+        d["グレード"] = "一般"
+    else:
+        d["グレード"] = d["グレード"].fillna("一般").replace("", "一般").astype(str)
     d["_mark"] = d["着"].map(mark)
     d = d.loc[~d["_mark"].map(is_absent)].copy()
     d["_fin"] = d["_mark"].map(is_finish)
