@@ -1,0 +1,12 @@
+{
+  "lr": 0.0006056788938496375,
+  "batch_size": 64,
+  "n_layers": 2,
+  "hidden_dim": 32,
+  "dropout": 0.3086175549991841,
+  "emb_dim": 8,
+  "weight_decay": 1.2648274301639835e-05,
+  "activation": "silu",
+  "scheduler": "plateau",
+  "aux_boat1_weight": 0.5
+}

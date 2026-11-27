@@ -1,0 +1,12 @@
+{
+  "lr": 0.0011314358831418612,
+  "batch_size": 128,
+  "n_layers": 3,
+  "hidden_dim": 32,
+  "dropout": 0.33550641865401826,
+  "emb_dim": 4,
+  "weight_decay": 0.00014197510554209838,
+  "activation": "gelu",
+  "scheduler": "cosine",
+  "aux_boat1_weight": 0.5
+}
