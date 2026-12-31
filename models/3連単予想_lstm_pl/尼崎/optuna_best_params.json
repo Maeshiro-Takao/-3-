@@ -1,0 +1,13 @@
+{
+  "epochs": 5,
+  "n_layers": 2,
+  "lr": 0.00038494616385649743,
+  "batch_size": 64,
+  "hidden_dim": 128,
+  "dropout": 0.18735658410554965,
+  "emb_dim": 4,
+  "weight_decay": 2.4664532073077053e-06,
+  "activation": "gelu",
+  "scheduler": "cosine",
+  "observed_rate": 1.0
+}

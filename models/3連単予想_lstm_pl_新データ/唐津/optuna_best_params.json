@@ -1,0 +1,19 @@
+{
+  "epochs": 4,
+  "n_layers": 2,
+  "lr": 0.00027468994425717137,
+  "batch_size": 64,
+  "hidden_dim": 128,
+  "dropout": 0.22787484130103935,
+  "emb_dim": 8,
+  "weight_decay": 3.133975150018768e-05,
+  "activation": "silu",
+  "scheduler": "plateau",
+  "observed_rate": 1.0,
+  "observed_features": [
+    "着順",
+    "進入",
+    "ST",
+    "決まり手"
+  ]
+}

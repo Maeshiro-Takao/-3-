@@ -1,0 +1,13 @@
+{
+  "epochs": 2,
+  "n_layers": 3,
+  "lr": 0.0009960193831909194,
+  "batch_size": 128,
+  "hidden_dim": 128,
+  "dropout": 0.3407458146676481,
+  "emb_dim": 8,
+  "weight_decay": 1.5662225085782326e-05,
+  "activation": "silu",
+  "scheduler": "cosine",
+  "observed_rate": 1.0
+}

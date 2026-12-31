@@ -1,0 +1,19 @@
+{
+  "epochs": 3,
+  "n_layers": 3,
+  "lr": 0.0015037711010245428,
+  "batch_size": 128,
+  "hidden_dim": 128,
+  "dropout": 0.3797699900958679,
+  "emb_dim": 4,
+  "weight_decay": 7.73823836688302e-06,
+  "activation": "gelu",
+  "scheduler": "cosine",
+  "observed_rate": 1.0,
+  "observed_features": [
+    "着順",
+    "進入",
+    "ST",
+    "決まり手"
+  ]
+}

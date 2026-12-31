@@ -1,360 +1,122 @@
-"""学習ループ・Optuna・Early Stopping・評価"""
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 import optuna
 import pandas as pd
 import torch
-from torch.utils.data import DataLoader
 
-from config import AUX_BOAT1_WEIGHT, CAT_COLS, NUM_COLS, TOP_N
-from dataset import RaceDataset, actual_trifecta, collate_races, vocab_sizes
-from model import RaceStrengthMLP
-from plackett_luce import (
-    boat1_first_bce,
-    brier_and_calibration,
-    plackett_luce_nll,
-    topk_hit,
-    trifecta_probs_from_log_strength,
+from config import (
+    CAT_COLS, DEVICE, EPOCHS_RANGE, HISTORY_RUNS, NUM_COLS, SUMMARY_CSV,
+    TEST_LABEL, TOP_N, VALID_LABEL, venue_out_dir,
 )
+from dataset import OBSERVED_SIZES, RaceData, vocab_sizes
+from lstm import RaceStrengthLSTM
+from plackett_luce import TRIFECTAS, plackett_luce_nll, trifecta_probs
+
+MODEL_FILE = "lstm_pl_model.pt"
+CONFIG_FILE = "lstm_pl_config.json"
+SUMMARY_METRICS = ["NLL", *[f"Top{k}(%)" for k in TOP_N]]
 
 
-def to_jsonable(obj: Any) -> Any:
-    if isinstance(obj, dict):
-        return {str(k): to_jsonable(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [to_jsonable(v) for v in obj]
-    if isinstance(obj, (np.integer,)):
-        return int(obj)
-    if isinstance(obj, (np.floating,)):
-        return float(obj)
-    if isinstance(obj, np.ndarray):
-        return obj.tolist()
-    return obj
-
-
-def device() -> torch.device:
-    if torch.backends.mps.is_available():
-        return torch.device("mps")
-    if torch.cuda.is_available():
-        return torch.device("cuda")
-    return torch.device("cpu")
-
-
-def make_loader(ds: RaceDataset, batch_size: int, shuffle: bool) -> DataLoader:
-    return DataLoader(
-        ds,
-        batch_size=batch_size,
-        shuffle=shuffle,
-        collate_fn=collate_races,
-        num_workers=0,
-    )
-
-
-def build_model(enc: dict, params: dict) -> RaceStrengthMLP:
-    n_layers = int(params["n_layers"])
-    hidden = int(params["hidden_dim"])
-    hidden_dims = [hidden] * n_layers
-    return RaceStrengthMLP(
+def build_model(enc: dict, params: dict) -> RaceStrengthLSTM:
+    n_observed = sum(OBSERVED_SIZES[f] for f in params["observed_features"])
+    return RaceStrengthLSTM(
         vocab_sizes=vocab_sizes(enc),
-        n_num=len(NUM_COLS),
+        n_num=len(NUM_COLS) + n_observed,
         emb_dim=int(params["emb_dim"]),
-        hidden_dims=hidden_dims,
+        hidden_dim=int(params["hidden_dim"]),
+        n_layers=int(params["n_layers"]),
         dropout=float(params["dropout"]),
         activation=str(params.get("activation", "relu")),
     )
 
 
+# ---------- 評価 ----------
+
 @torch.no_grad()
-def evaluate_nll(model: RaceStrengthMLP, loader: DataLoader, dev: torch.device) -> float:
+def predict(model: RaceStrengthLSTM, data: RaceData, observed: bool, batch_size: int = 1024) -> torch.Tensor:
+    """全レースの log(強さ) (R, 6)。observed: 過去走の結果を入力するか"""
     model.eval()
-    total, n = 0.0, 0
-    for batch in loader:
-        cat = batch["cat"].to(dev)
-        num = batch["num"].to(dev)
-        mask = batch["mask"].to(dev)
-        order = batch["order"].to(dev)
-        order_len = batch["order_len"].to(dev)
-        log_s = model(cat, num, mask)
-        loss = plackett_luce_nll(log_s, mask, order, order_len)
-        bs = cat.size(0)
-        total += float(loss.item()) * bs
-        n += bs
-    return total / max(n, 1)
+    device = next(model.parameters()).device
+    batches = data.batches(batch_size, device, observed_rate=float(observed))
+    return torch.cat([model(b.cat, b.num, b.run_len) for b in batches]).cpu()
 
 
-def train_one_epoch(
-    model: RaceStrengthMLP,
-    loader: DataLoader,
-    optim: torch.optim.Optimizer,
-    dev: torch.device,
-    *,
-    aux_weight: float = AUX_BOAT1_WEIGHT,
-) -> tuple[float, float]:
+def evaluate(model: RaceStrengthLSTM, data: RaceData, observed: bool) -> dict:
+    """NLL（Plackett-Luce、完走艇の着順全体）と 3連単の Top-K 的中率"""
+    z = predict(model, data, observed)
+    probs = trifecta_probs(z, data.mask)  # (R, 120)
+    actual = (TRIFECTAS == data.order[:, None, :3]).all(-1)  # 実際の3連単の列
+    rank = (probs > probs[actual][:, None]).sum(1) + 1  # 実際の組番が確率の高い順で何番目か
+    return {
+        "n_races": len(data),
+        "nll": plackett_luce_nll(z, data.order, data.order_len).mean().item(),
+        **{f"top{k}": (rank <= k).double().mean().item() for k in TOP_N},
+    }
+
+
+def format_metrics(m: dict) -> str:
+    return f"NLL={m['nll']:.4f}  " + "  ".join(f"Top{k}={100 * m[f'top{k}']:.2f}%" for k in TOP_N)
+
+
+# ---------- 学習 ----------
+
+def train_epoch(model, data: RaceData, optim, params: dict, device) -> float:
     model.train()
-    total_pl, total_aux, n = 0.0, 0.0, 0
-    for batch in loader:
-        cat = batch["cat"].to(dev)
-        num = batch["num"].to(dev)
-        mask = batch["mask"].to(dev)
-        boats = batch["boats"].to(dev)
-        order = batch["order"].to(dev)
-        order_len = batch["order_len"].to(dev)
+    total = torch.zeros((), device=device)
+    batches = data.batches(
+        int(params["batch_size"]), device, shuffle=True, observed_rate=params["observed_rate"]
+    )
+    for b in batches:
+        loss = plackett_luce_nll(model(b.cat, b.num, b.run_len), b.order, b.order_len).mean()
         optim.zero_grad(set_to_none=True)
-        log_s = model(cat, num, mask)
-        pl = plackett_luce_nll(log_s, mask, order, order_len)
-        aux = boat1_first_bce(log_s, boats, mask, order, order_len)
-        loss = pl + float(aux_weight) * aux
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
         optim.step()
-        bs = cat.size(0)
-        total_pl += float(pl.item()) * bs
-        total_aux += float(aux.item()) * bs
-        n += bs
-    return total_pl / max(n, 1), total_aux / max(n, 1)
+        total += loss.detach() * len(b.order)
+    return total.item() / len(data)
 
 
 def fit_model(
-    train_df: pd.DataFrame,
-    valid_df: pd.DataFrame | None,
-    enc: dict,
-    means: np.ndarray,
-    stds: np.ndarray,
-    params: dict,
-    *,
-    max_epochs: int = 50,
-    patience: int = 8,
-    scheduler_type: str = "cosine",
-    verbose: bool = True,
-    train_ds: RaceDataset | None = None,
-    valid_ds: RaceDataset | None = None,
-    trial: optuna.Trial | None = None,
-) -> tuple[RaceStrengthMLP, dict]:
-    """Early Stopping 付き学習。valid がなければ train NLL で監視。"""
-    dev = device()
-    if train_ds is None:
-        train_ds = RaceDataset(train_df, enc, means, stds, train=True)
-    train_loader = make_loader(train_ds, int(params["batch_size"]), shuffle=True)
-    valid_loader = None
-    if valid_ds is None and valid_df is not None and len(valid_df):
-        valid_ds = RaceDataset(valid_df, enc, means, stds, train=True)
-    if valid_ds is not None:
-        valid_loader = make_loader(valid_ds, int(params["batch_size"]), shuffle=False)
-
-    model = build_model(enc, params).to(dev)
+    train: RaceData, valid: RaceData, enc: dict, params: dict, *, verbose: bool = True, device=DEVICE
+) -> tuple[RaceStrengthLSTM, list[dict]]:
+    """params["epochs"] 回を最後まで学習し、最終エポックのモデルと各エポックの記録を返す。"""
+    model = build_model(enc, params).to(device)
     optim = torch.optim.AdamW(
-        model.parameters(),
-        lr=float(params["lr"]),
-        weight_decay=float(params["weight_decay"]),
+        model.parameters(), lr=float(params["lr"]), weight_decay=float(params["weight_decay"])
     )
-    if scheduler_type == "plateau":
-        sched = torch.optim.lr_scheduler.ReduceLROnPlateau(
-            optim, mode="min", factor=0.5, patience=3
-        )
+    epochs = int(params["epochs"])
+    plateau = params["scheduler"] == "plateau"
+    if plateau:
+        sched = torch.optim.lr_scheduler.ReduceLROnPlateau(optim, mode="min", factor=0.5, patience=3)
     else:
-        sched = torch.optim.lr_scheduler.CosineAnnealingLR(optim, T_max=max_epochs)
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(optim, T_max=epochs)
 
-    best_state = None
-    best_val = float("inf")
-    bad = 0
     history = []
-    use_early_stop = valid_loader is not None
-
-    aux_weight = float(params.get("aux_boat1_weight", AUX_BOAT1_WEIGHT))
-    for epoch in range(1, max_epochs + 1):
-        tr, tr_aux = train_one_epoch(
-            model, train_loader, optim, dev, aux_weight=aux_weight
-        )
-        if valid_loader is not None:
-            va = evaluate_nll(model, valid_loader, dev)
-            monitor = va
-        else:
-            va = tr
-            monitor = tr
-
-        if scheduler_type == "plateau":
-            sched.step(monitor)
-        else:
-            sched.step()
-
-        history.append({
-            "epoch": epoch, "train_nll": tr, "train_aux_bce": tr_aux, "valid_nll": va,
-        })
+    for epoch in range(1, epochs + 1):
+        start = time.monotonic()
+        train_nll = train_epoch(model, train, optim, params, device)
+        metrics = evaluate(model, valid, params["observed_rate"] > 0)
+        sched.step(metrics["nll"]) if plateau else sched.step()
+        history.append({"epoch": epoch, "train_nll": train_nll, **metrics})
         if verbose:
-            print(
-                f"  epoch {epoch:03d}  train_nll={tr:.4f}  "
-                f"aux_bce={tr_aux:.4f}  valid_nll={va:.4f}"
-            )
-
-        if trial is not None:
-            trial.report(monitor, epoch)
-            if trial.should_prune():
-                raise optuna.TrialPruned()
-
-        if monitor < best_val - 1e-5:
-            best_val = monitor
-            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-            bad = 0
-        elif use_early_stop:
-            bad += 1
-            if bad >= patience:
-                if verbose:
-                    print(f"  early stop at epoch {epoch}")
-                break
-
-    if best_state is not None:
-        model.load_state_dict(best_state)
-    return model, {"best_valid_nll": best_val, "history": history}
+            print(f"  epoch {epoch:02d}/{epochs}  train_nll={train_nll:.4f}  "
+                  f"検証: {format_metrics(metrics)}  ({time.monotonic() - start:.0f}秒)", flush=True)
+    return model, history
 
 
-@torch.no_grad()
-def evaluate_trifecta(
-    model: RaceStrengthMLP,
-    df: pd.DataFrame,
-    enc: dict,
-    means: np.ndarray,
-    stds: np.ndarray,
-    batch_size: int = 64,
-) -> tuple[dict, pd.DataFrame]:
-    """推論用データ（全出走）で 3連単指標を計算"""
-    from dataset import add_features
-
-    # df は prepare 済みを想定
-    feat = add_features(df)
-    ds = RaceDataset(df, enc, means, stds, train=False)
-    loader = make_loader(ds, batch_size, shuffle=False)
-    dev = device()
-    model = model.to(dev)
-    model.eval()
-
-    # key → actual
-    actuals = {}
-    for key, race in feat.groupby(["開催日", "日目", "レース"], sort=False):
-        a = actual_trifecta(race)
-        if a is not None:
-            actuals[key] = a
-
-    rows = []
-    p_actuals = []
-    top1_hits = []
-    top1_confs = []
-    metrics_acc = {f"top{k}": 0 for k in TOP_N}
-    n_races = 0
-
-    # NLL は完走順で別途
-    train_ds = RaceDataset(df, enc, means, stds, train=True)
-    nll = evaluate_nll(model, make_loader(train_ds, batch_size, False), dev)
-
-    for batch in loader:
-        cat = batch["cat"].to(dev)
-        num = batch["num"].to(dev)
-        mask = batch["mask"].to(dev)
-        boats = batch["boats"].to(dev)
-        log_s = model(cat, num, mask)
-        probs_list = trifecta_probs_from_log_strength(log_s, boats, mask)
-
-        for key, probs in zip(batch["keys"], probs_list):
-            actual = actuals.get(key)
-            if actual is None or not probs:
-                continue
-            n_races += 1
-            p_act = float(probs.get(actual, 0.0))
-            p_actuals.append(p_act)
-            ranked = sorted(probs.items(), key=lambda x: -x[1])
-            top1 = ranked[0]
-            top1_hits.append(int(top1[0] == actual))
-            top1_confs.append(float(top1[1]))
-            for k in TOP_N:
-                metrics_acc[f"top{k}"] += topk_hit(probs, actual, k)
-
-            # 上位120（または全通り）を行展開用に保持（要約は top のみ）
-            rows.append({
-                "開催日": key[0], "日目": key[1], "レース": key[2],
-                "実際": f"{actual[0]}-{actual[1]}-{actual[2]}",
-                "予測Top1": f"{top1[0][0]}-{top1[0][1]}-{top1[0][2]}",
-                "予測Top1確率": top1[1],
-                "実際確率": p_act,
-                "n通り": len(probs),
-            })
-
-    brier, ece_truth = brier_and_calibration(p_actuals)
-    # Top1 calibration ECE
-    ece_top1 = _ece_binary(top1_confs, top1_hits)
-
-    metrics = {
-        "n_races": n_races,
-        "nll": nll,
-        **{f"top{k}_acc": metrics_acc[f"top{k}"] / max(n_races, 1) for k in TOP_N},
-        "brier": brier,
-        "ece_true_outcome": ece_truth,
-        "ece_top1": ece_top1,
-        "mean_p_actual": float(np.mean(p_actuals)) if p_actuals else float("nan"),
-    }
-    return metrics, pd.DataFrame(rows)
-
-
-def _ece_binary(confs: list[float], hits: list[int], n_bins: int = 10) -> float:
-    if not confs:
-        return float("nan")
-    p = np.asarray(confs, dtype=np.float64)
-    y = np.asarray(hits, dtype=np.float64)
-    bins = np.linspace(0, 1, n_bins + 1)
-    ece = 0.0
-    n = len(p)
-    for i in range(n_bins):
-        lo, hi = bins[i], bins[i + 1]
-        m = (p >= lo) & (p < hi if i < n_bins - 1 else p <= hi)
-        if m.any():
-            ece += (m.sum() / n) * abs(y[m].mean() - p[m].mean())
-    return float(ece)
-
-
-@torch.no_grad()
-def export_all_probs(
-    model: RaceStrengthMLP,
-    df: pd.DataFrame,
-    enc: dict,
-    means: np.ndarray,
-    stds: np.ndarray,
-    out_csv: Path,
-    batch_size: int = 32,
-) -> None:
-    """各レースの全 nP3 確率を CSV 保存"""
-    ds = RaceDataset(df, enc, means, stds, train=False)
-    loader = make_loader(ds, batch_size, shuffle=False)
-    dev = device()
-    model = model.to(dev)
-    model.eval()
-    rows = []
-    for batch in loader:
-        cat = batch["cat"].to(dev)
-        num = batch["num"].to(dev)
-        mask = batch["mask"].to(dev)
-        boats = batch["boats"].to(dev)
-        log_s = model(cat, num, mask)
-        for key, probs in zip(
-            batch["keys"],
-            trifecta_probs_from_log_strength(log_s, boats, mask),
-        ):
-            for (a, b, c), p in sorted(probs.items(), key=lambda x: -x[1]):
-                rows.append({
-                    "開催日": key[0], "日目": key[1], "レース": key[2],
-                    "組番": f"{a}-{b}-{c}", "確率": p,
-                })
-    pd.DataFrame(rows).to_csv(out_csv, index=False)
-
+# ---------- Optuna ----------
 
 def suggest_params(trial: optuna.Trial) -> dict:
-    n_layers = trial.suggest_int("n_layers", 2, 3)
     return {
+        "epochs": trial.suggest_int("epochs", *EPOCHS_RANGE),
+        "n_layers": trial.suggest_int("n_layers", 2, 3),
         "lr": trial.suggest_float("lr", 1e-4, 3e-3, log=True),
         "batch_size": trial.suggest_categorical("batch_size", [32, 64, 128]),
-        "n_layers": n_layers,
         "hidden_dim": trial.suggest_categorical("hidden_dim", [32, 64, 128]),
         "dropout": trial.suggest_float("dropout", 0.0, 0.4),
         "emb_dim": trial.suggest_categorical("emb_dim", [4, 8, 16]),
@@ -365,74 +127,115 @@ def suggest_params(trial: optuna.Trial) -> dict:
 
 
 def optuna_search(
-    train_df: pd.DataFrame,
-    valid_df: pd.DataFrame,
-    enc: dict,
-    means: np.ndarray,
-    stds: np.ndarray,
-    n_trials: int,
-    *,
-    max_epochs: int = 12,
-    patience: int = 4,
+    train: RaceData, valid: RaceData, enc: dict, n_trials: int, fixed: dict, *, device=DEVICE
 ) -> tuple[dict, optuna.Study]:
-    train_ds = RaceDataset(train_df, enc, means, stds, train=True)
-    valid_ds = RaceDataset(valid_df, enc, means, stds, train=True)
+    """検証 NLL が最小のハイパーパラメータを探す。
+    途中打ち切りはせず、Top-K も trial ごとに記録する。fixed は探索しない設定。
+    """
 
     def objective(trial: optuna.Trial) -> float:
-        params = suggest_params(trial)
-        model, info = fit_model(
-            train_df, valid_df, enc, means, stds, params,
-            max_epochs=max_epochs, patience=patience,
-            scheduler_type=params["scheduler"],
-            verbose=False,
-            train_ds=train_ds,
-            valid_ds=valid_ds,
-            trial=trial,
-        )
-        del model
-        if torch.backends.mps.is_available():
+        params = {**suggest_params(trial), **fixed}
+        start = time.monotonic()
+        _, history = fit_model(train, valid, enc, params, verbose=False, device=device)
+        metrics = history[-1]
+        for key, value in metrics.items():
+            trial.set_user_attr(key, value)
+        if device == "mps":
             torch.mps.empty_cache()
-        return float(info["best_valid_nll"])
+        print(f"  trial {trial.number + 1:02d}/{n_trials}  {format_metrics(metrics)}  "
+              f"({params['epochs']}エポック, {time.monotonic() - start:.0f}秒)", flush=True)
+        return metrics["nll"]
 
-    study = optuna.create_study(
-        direction="minimize",
-        pruner=optuna.pruners.MedianPruner(n_startup_trials=3, n_warmup_steps=3),
-    )
-    study.optimize(objective, n_trials=n_trials, show_progress_bar=True)
-    best = {
-        "lr": study.best_params["lr"],
-        "batch_size": study.best_params["batch_size"],
-        "n_layers": study.best_params["n_layers"],
-        "hidden_dim": study.best_params["hidden_dim"],
-        "dropout": study.best_params["dropout"],
-        "emb_dim": study.best_params["emb_dim"],
-        "weight_decay": study.best_params["weight_decay"],
-        "activation": study.best_params["activation"],
-        "scheduler": study.best_params["scheduler"],
-        "aux_boat1_weight": AUX_BOAT1_WEIGHT,
-    }
-    return best, study
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
+    study = optuna.create_study(direction="minimize")
+    study.optimize(objective, n_trials=n_trials)
+    return {**study.best_params, **fixed}, study
 
 
-def save_artifacts(
-    out_dir: Path,
-    model: RaceStrengthMLP,
-    enc: dict,
-    means: np.ndarray,
-    stds: np.ndarray,
-    params: dict,
-    extra: dict | None = None,
-) -> None:
+# ---------- 保存・読込 ----------
+
+def save_model(venue: str, model, enc: dict, means: np.ndarray, stds: np.ndarray,
+               params: dict, extra: dict) -> Path:
+    out_dir = venue_out_dir(venue)
     out_dir.mkdir(parents=True, exist_ok=True)
-    torch.save(model.state_dict(), out_dir / "mlp_pl_model.pt")
-    payload = {
-        "encoders": enc,
+    torch.save(model.state_dict(), out_dir / MODEL_FILE)
+    config = {
+        "venue": venue,
+        "sequence": "racer_runs",
+        "history_runs": HISTORY_RUNS,
+        "params": params,
+        **extra,
         "cat_cols": CAT_COLS,
         "num_cols": NUM_COLS,
         "means": means.tolist(),
         "stds": stds.tolist(),
-        "params": params,
-        **(extra or {}),
+        "encoders": enc,
     }
-    with open(out_dir / "mlp_pl_config.json", "w", encoding="utf-8") as f:
-        json.dump(to_jsonable(payload), f, ensure_ascii=False, indent=2)
+    (out_dir / CONFIG_FILE).write_text(
+        json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    return out_dir
+
+
+def load_model(venue: str, device=DEVICE) -> tuple[RaceStrengthLSTM, dict]:
+    """学習済みモデルと、前処理に必要な設定（encoders / means / stds / history_runs）"""
+    out_dir = venue_out_dir(venue)
+    cfg = json.loads((out_dir / CONFIG_FILE).read_text(encoding="utf-8"))
+    if cfg["cat_cols"] != CAT_COLS or cfg["num_cols"] != NUM_COLS:
+        raise ValueError(f"{venue}: 学習時と特徴量が違います。再学習してください")
+    cfg["means"] = np.asarray(cfg["means"], dtype=np.float32)
+    cfg["stds"] = np.asarray(cfg["stds"], dtype=np.float32)
+    model = build_model(cfg["encoders"], cfg["params"])
+    model.load_state_dict(torch.load(out_dir / MODEL_FILE, map_location="cpu", weights_only=True))
+    return model.to(device), cfg
+
+
+def save_summary(label: str, venue: str, m: dict) -> pd.DataFrame:
+    """
+    場別の NLL と Top-K を1つの CSV にまとめる。
+    同じ区分・場の行は上書きし、区分ごとに全場（レース数で加重平均）の行を付け直す。
+    学習し直した場（検証の行を書く時）は、前のモデルのテスト結果も消す。
+    """
+    digits = {"NLL": 4, **{f"Top{k}(%)": 2 for k in TOP_N}}
+    rows = pd.DataFrame([{
+        "区分": label, "場": venue, "レース数": m["n_races"],
+        "NLL": m["nll"],
+        **{f"Top{k}(%)": 100 * m[f"top{k}"] for k in TOP_N},
+    }]).round(digits)
+    if SUMMARY_CSV.exists():
+        old = pd.read_csv(SUMMARY_CSV)
+        replaced = (old["場"] == venue) & ((old["区分"] == label) | (label == VALID_LABEL))
+        rows = pd.concat([old[(old["場"] != "全場") & ~replaced], rows], ignore_index=True)
+
+    blocks = []
+    for phase in dict.fromkeys([VALID_LABEL, TEST_LABEL, *rows["区分"]]):  # 検証 → テストの順
+        part = rows[rows["区分"] == phase].sort_values("場")
+        if part.empty:
+            continue
+        n = part["レース数"]
+        total = part[SUMMARY_METRICS].mul(n, axis=0).sum() / n.sum()
+        blocks += [pd.DataFrame([{"区分": phase, "場": "全場", "レース数": n.sum(), **total}]), part]
+    table = pd.concat(blocks, ignore_index=True).round(digits)
+    SUMMARY_CSV.parent.mkdir(parents=True, exist_ok=True)
+    table.to_csv(SUMMARY_CSV, index=False, encoding="utf-8-sig")
+    return table
+
+
+def print_summary() -> None:
+    if SUMMARY_CSV.exists():
+        print(f"\n場別結果 → {SUMMARY_CSV}")
+        print(pd.read_csv(SUMMARY_CSV).to_string(index=False))
+
+
+def export_probs(model: RaceStrengthLSTM, data: RaceData, observed: bool, out_csv: Path) -> None:
+    """各レースの全 3連単確率を、レースごとに確率の高い順で CSV 保存"""
+    probs = trifecta_probs(predict(model, data, observed), data.mask).numpy().ravel()
+    boats = data.boats[:, TRIFECTAS].reshape(-1, 3)  # 組番（艇番）
+    race = np.repeat(np.arange(len(data)), len(TRIFECTAS))
+    keep = (boats > 0).all(1).numpy()  # 空き枠を含む組を除く
+    table = data.keys.iloc[race[keep]].reset_index(drop=True)
+    table["組番"] = ["-".join(map(str, b)) for b in boats[keep].tolist()]
+    table["確率"] = probs[keep]
+    table = table.iloc[np.lexsort((-probs[keep], race[keep]))]
+    out_csv.parent.mkdir(parents=True, exist_ok=True)
+    table.to_csv(out_csv, index=False)

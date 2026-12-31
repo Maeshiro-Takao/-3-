@@ -1,0 +1,13 @@
+{
+  "epochs": 3,
+  "n_layers": 2,
+  "lr": 0.002234809542726011,
+  "batch_size": 64,
+  "hidden_dim": 32,
+  "dropout": 0.22340559502872395,
+  "emb_dim": 4,
+  "weight_decay": 1.0631570155963655e-06,
+  "activation": "relu",
+  "scheduler": "plateau",
+  "observed_rate": 1.0
+}

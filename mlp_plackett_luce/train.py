@@ -1,50 +1,40 @@
-#!/usr/bin/env python3
-"""MLP + Plackett-Luce を場ごとに学習する（場のデータを混ぜない）。"""
 from __future__ import annotations
 
 import argparse
 import json
 import sys
+import time
 from pathlib import Path
 
-import pandas as pd
-
-ROOT = Path(__file__).resolve().parent
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from config import (  # noqa: E402
-    AUX_BOAT1_WEIGHT,
-    TRAIN_YEARS,
-    list_venues,
-    venue_out_dir,
-    venue_train_dir,
+    CAT_COLS, N_TRIALS, NUM_COLS, OBSERVED_FEATURES, OBSERVED_RATE, TRAIN_YEARS, VALID_LABEL,
+    VALID_YEAR, list_venues, venue_out_dir,
 )
-from dataset import build_feature_store, load_years, prepare  # noqa: E402
+from dataset import RaceData, build_feature_store, load_years, prepare  # noqa: E402
 from trainer import (  # noqa: E402
-    evaluate_trifecta,
-    export_all_probs,
-    fit_model,
-    optuna_search,
-    save_artifacts,
-    to_jsonable,
+    export_probs, fit_model, format_metrics, optuna_search, print_summary, save_model,
+    save_summary,
 )
 
 
 def parse_args():
-    p = argparse.ArgumentParser(description="Train MLP+Plackett-Luce per venue")
+    p = argparse.ArgumentParser(description="Train LSTM+Plackett-Luce per venue")
     p.add_argument("--venue", action="append", default=[], help="場名。未指定なら全場")
-    p.add_argument("--n-trials", type=int, default=8)
-    p.add_argument("--max-epochs", type=int, default=50)
-    p.add_argument("--optuna-epochs", type=int, default=12)
-    p.add_argument("--patience", type=int, default=8)
+    p.add_argument("--n-trials", type=int, default=N_TRIALS)
+    p.add_argument("--observed-rate", type=float, default=OBSERVED_RATE,
+                   help="過去走の結果を入力するレースの割合（0〜1）")
     p.add_argument("--skip-optuna", action="store_true")
     p.add_argument("--export-probs", action="store_true")
     p.add_argument("--params-json", type=str, default="")
+    p.add_argument("--resume", action="store_true", help="今の特徴量で学習済みの場は飛ばす")
     return p.parse_args()
 
 
 def default_params() -> dict:
     return {
+        "epochs": 4,
         "lr": 1e-3,
         "batch_size": 64,
         "n_layers": 2,
@@ -54,82 +44,72 @@ def default_params() -> dict:
         "weight_decay": 1e-4,
         "activation": "relu",
         "scheduler": "cosine",
-        "aux_boat1_weight": AUX_BOAT1_WEIGHT,
     }
 
 
-def train_venue(venue: str, args) -> None:
-    out_dir = venue_out_dir(venue)
-    train_dir = venue_train_dir(venue)
-    train_dir.mkdir(parents=True, exist_ok=True)
+def choose_params(args, train: RaceData, valid: RaceData, enc: dict, train_dir: Path) -> dict:
+    fixed = {"observed_rate": args.observed_rate, "observed_features": OBSERVED_FEATURES}
+    if args.params_json:
+        print(f"  params from {args.params_json}")
+        params = json.loads(Path(args.params_json).read_text(encoding="utf-8"))
+        return {**default_params(), **params, **fixed}
+    if args.skip_optuna:
+        print("  default params")
+        return {**default_params(), **fixed}
+    print(f"  [Optuna] n_trials={args.n_trials}")
+    params, study = optuna_search(train, valid, enc, args.n_trials, fixed)
+    study.trials_dataframe().to_csv(train_dir / "optuna_trials.csv", index=False)
+    print(f"  Best params: {params}")
+    return params
 
+
+def already_trained(venue: str) -> bool:
+    path = venue_out_dir(venue) / "lstm_pl_config.json"
+    if not path.exists() or not (venue_out_dir(venue) / "lstm_pl_model.pt").exists():
+        return False
+    cfg = json.loads(path.read_text(encoding="utf-8"))
+    return cfg.get("cat_cols") == CAT_COLS and cfg.get("num_cols") == NUM_COLS
+
+
+def train_venue(venue: str, args) -> None:
     print(f"\n======== {venue} ========")
+    if args.resume and already_trained(venue):
+        print("  skip: 学習済み")
+        return
+    start = time.monotonic()
     raw = load_years(TRAIN_YEARS, venue)
     if raw.empty:
-        print(f"  skip: 学習データなし")
+        print("  skip: 学習データなし")
         return
     df = prepare(raw)
-    n_races = df.groupby(["開催日", "日目", "レース"]).ngroups
-    print(f"  rows={len(df):,}  races={n_races:,}")
+    train_df, valid_df = df[df["__year"] < VALID_YEAR], df[df["__year"] == VALID_YEAR]
+    if train_df.empty or valid_df.empty:
+        print(f"  skip: {VALID_YEAR}年より前の学習データ、または{VALID_YEAR}年の検証データなし")
+        return
 
     enc, means, stds = build_feature_store(df)
-    valid_year = max(TRAIN_YEARS)
-    train_hpo = df[df["__year"] < valid_year]
-    valid_hpo = df[df["__year"] == valid_year]
+    train = RaceData(train_df, enc, means, stds)
+    valid = RaceData(valid_df, enc, means, stds, history=train_df)
+    print(f"  学習 {TRAIN_YEARS.start}-{VALID_YEAR - 1}年: {len(train):,}レース  "
+          f"検証 {VALID_YEAR}年: {len(valid):,}レース")
 
-    if args.params_json:
-        with open(args.params_json, encoding="utf-8") as f:
-            best_params = json.load(f)
-        print(f"  params from {args.params_json}")
-    elif args.skip_optuna or len(valid_hpo) == 0 or len(train_hpo) == 0:
-        best_params = default_params()
-        print("  default params")
-    else:
-        print(f"  [Optuna] n_trials={args.n_trials}")
-        best_params, study = optuna_search(
-            train_hpo, valid_hpo, enc, means, stds,
-            n_trials=args.n_trials,
-            max_epochs=args.optuna_epochs,
-            patience=min(5, args.patience),
-        )
-        study.trials_dataframe().to_csv(train_dir / "optuna_trials.csv", index=False)
-        print(f"  Best params: {best_params}  best_nll={study.best_value:.4f}")
+    out_dir = venue_out_dir(venue)
+    train_dir = out_dir / "学習"
+    train_dir.mkdir(parents=True, exist_ok=True)
+    params = choose_params(args, train, valid, enc, train_dir)
+    (out_dir / "optuna_best_params.json").write_text(
+        json.dumps(params, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
 
-    with open(out_dir / "optuna_best_params.json", "w", encoding="utf-8") as f:
-        json.dump(to_jsonable(best_params), f, ensure_ascii=False, indent=2)
-
-    train_df = train_hpo if len(valid_hpo) else df
-    valid_df = valid_hpo if len(valid_hpo) else None
-    print(f"  [Final] train={TRAIN_YEARS.start}-{valid_year - 1}  valid={valid_year}  early_stop={valid_df is not None}")
-    model, info = fit_model(
-        train_df, valid_df, enc, means, stds, best_params,
-        max_epochs=args.max_epochs, patience=args.patience,
-        scheduler_type=best_params.get("scheduler", "cosine"),
-    )
-    eval_df = valid_df if valid_df is not None else train_df
-    metrics, summary = evaluate_trifecta(
-        model, eval_df, enc, means, stds, int(best_params["batch_size"])
-    )
-    summary.to_csv(train_dir / "評価結果.csv", index=False)
-    pd.DataFrame([{"場": venue, **metrics}]).to_csv(
-        train_dir / "最終学習メトリクス.csv", index=False
-    )
-    print(json.dumps(to_jsonable({"場": venue, **metrics}), ensure_ascii=False, indent=2))
-
-    save_artifacts(
-        out_dir, model, enc, means, stds, best_params,
-        extra={
-            "venue": venue,
-            "final_train_metrics": metrics,
-            "fit_info": {"best_valid_nll": info["best_valid_nll"]},
-        },
-    )
+    print("  [Final]")
+    model, history = fit_model(train, valid, enc, params)
+    metrics = history[-1]
+    save_model(venue, model, enc, means, stds, params, {"history": history})
+    save_summary(VALID_LABEL, venue, metrics)
     if args.export_probs:
-        export_all_probs(
-            model, df, enc, means, stds,
-            train_dir / "予測結果_nP3.csv",
-            batch_size=int(best_params["batch_size"]),
-        )
+        export_probs(model, RaceData(df, enc, means, stds), params["observed_rate"] > 0,
+                     train_dir / "予測結果_nP3.csv")
+    print(f"  {venue} {VALID_LABEL}: {format_metrics(metrics)}  ({(time.monotonic() - start) / 60:.1f}分)")
     print(f"  Saved → {out_dir}")
 
 
@@ -139,6 +119,7 @@ def main():
     print("場別学習:", " ".join(venues))
     for venue in venues:
         train_venue(venue, args)
+    print_summary()
 
 
 if __name__ == "__main__":
